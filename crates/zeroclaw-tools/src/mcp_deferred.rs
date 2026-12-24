@@ -36,6 +36,14 @@ impl DeferredMcpToolStub {
         }
     }
 
+    pub(crate) fn search_entry(&self) -> toolcue::Tool {
+        search_entry(
+            &self.prefixed_name,
+            &self.description,
+            &self.def.input_schema,
+        )
+    }
+
     /// Materialize this stub into a live [`McpToolWrapper`].
     ///
     /// `security` is the execution-scope [`SecurityPolicy`] snapshot (source of
@@ -130,32 +138,20 @@ impl DeferredMcpToolSet {
         self.stubs.iter().find(|s| s.prefixed_name == name)
     }
 
-    /// Keyword search — returns stubs whose name or description contains any
-    /// of the query terms (case-insensitive). Results are ranked by number of
-    /// matching terms (descending).
+    /// Keyword search over names, descriptions and input parameters, best
+    /// match first. An empty query returns the first stubs.
     pub fn search(&self, query: &str, max_results: usize) -> Vec<&DeferredMcpToolStub> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-        if terms.is_empty() {
+        if query.trim().is_empty() {
             return self.stubs.iter().take(max_results).collect();
         }
-
-        let mut scored: Vec<(&DeferredMcpToolStub, usize)> = self
+        let index = self
             .stubs
             .iter()
-            .filter_map(|stub| {
-                let hits = deferred_search_score(&stub.prefixed_name, &stub.description, &terms);
-                if hits > 0 { Some((stub, hits)) } else { None }
-            })
+            .map(DeferredMcpToolStub::search_entry)
             .collect();
-
-        scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-        scored
-            .into_iter()
-            .take(max_results)
-            .map(|(s, _)| s)
+        ranked_names(&index, query, max_results)
+            .iter()
+            .filter_map(|name| self.get_by_name(name))
             .collect()
     }
 
@@ -176,13 +172,34 @@ impl DeferredMcpToolSet {
     }
 }
 
-/// Shared keyword ranking for MCP stubs and built-in schema metadata.
-pub(crate) fn deferred_search_score(name: &str, description: &str, terms: &[String]) -> usize {
-    let haystack = format!("{name} {description}").to_ascii_lowercase();
-    terms
+/// A deferred tool as keyword search sees it. The `<server>__` prefix is a
+/// field of its own, so a tool is also found by its bare name.
+pub(crate) fn search_entry(
+    name: &str,
+    description: &str,
+    parameters: &serde_json::Value,
+) -> toolcue::Tool {
+    let (server, tool) = match name.split_once("__") {
+        Some((server, tool)) if !server.is_empty() && !tool.is_empty() => (server, tool),
+        _ => ("", name),
+    };
+    toolcue::Tool::new(tool)
+        .server(server)
+        .description(description)
+        .schema(parameters)
+}
+
+/// Shared keyword ranking for MCP stubs and built-in schema metadata: the
+/// names of the best matches, best first.
+pub(crate) fn ranked_names(index: &toolcue::Index, query: &str, max_results: usize) -> Vec<String> {
+    index
+        .search(query, max_results)
         .iter()
-        .filter(|term| haystack.contains(term.as_str()))
-        .count()
+        .map(|hit| match hit.server {
+            "" => hit.name.to_string(),
+            server => format!("{server}__{}", hit.name),
+        })
+        .collect()
 }
 
 // ── ActivatedToolSet ─────────────────────────────────────────────────────
