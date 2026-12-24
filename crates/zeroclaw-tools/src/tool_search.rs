@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 
-use crate::mcp_deferred::{ActivatedToolSet, DeferredMcpToolSet, deferred_search_score};
+use crate::mcp_deferred::{
+    ActivatedToolSet, DeferredMcpToolSet, DeferredMcpToolStub, SearchEntry, ranked_names,
+};
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, ToolSpec};
 
 /// Default maximum number of search results.
@@ -272,32 +274,30 @@ impl ToolSearchTool {
                 poisoned.into_inner()
             }
         };
-        let terms: Vec<_> = query
-            .split_whitespace()
-            .map(str::to_ascii_lowercase)
-            .collect();
-        // Rank the combined catalog before capping. Denied names never occupy
-        // a result slot. MCP ties preserve the registry's existing order.
-        let mut results = Vec::new();
+        // Rank the combined catalog before capping. Denied names never enter
+        // it, so they neither occupy a result slot nor affect scores.
+        let mut entries = Vec::new();
         if let Some(deferred) = deferred.as_ref() {
-            for stub in &deferred.stubs {
-                let hits = deferred_search_score(&stub.prefixed_name, &stub.description, &terms);
-                if hits > 0 && self.is_allowed(&stub.prefixed_name) {
-                    results.push((stub.prefixed_name.clone(), hits));
-                }
+            entries.extend(
+                deferred
+                    .stubs
+                    .iter()
+                    .filter(|stub| self.is_allowed(&stub.prefixed_name))
+                    .map(DeferredMcpToolStub::search_entry),
+            );
+        }
+        for spec in guard.deferred_builtin_specs() {
+            if self.is_allowed(&spec.name) {
+                let projected = crate::send_via::contextual_discovery_spec(spec);
+                let spec = projected.as_ref().unwrap_or(spec);
+                entries.push(SearchEntry::new(
+                    &spec.name,
+                    &spec.description,
+                    &spec.parameters,
+                ));
             }
         }
-        let mut builtin_specs: Vec<_> = guard.deferred_builtin_specs().collect();
-        builtin_specs.sort_by(|a, b| a.name.cmp(&b.name));
-        for spec in builtin_specs {
-            let projected = crate::send_via::contextual_discovery_spec(spec);
-            let spec = projected.as_ref().unwrap_or(spec);
-            let hits = deferred_search_score(&spec.name, &spec.description, &terms);
-            if hits > 0 && self.is_allowed(&spec.name) {
-                results.push((spec.name.clone(), hits));
-            }
-        }
-        results.sort_by_key(|entry| std::cmp::Reverse(entry.1));
+        let results = ranked_names(entries, query);
         if results.is_empty() {
             return Ok(ToolResult {
                 success: true,
@@ -308,7 +308,7 @@ impl ToolSearchTool {
         let mut output = String::from("<functions>\n");
         let mut newly_activated = Vec::new();
         let mut returned_names = std::collections::HashSet::new();
-        for (name, _) in &results {
+        for name in &results {
             if returned_names.len() >= max_results {
                 break;
             }
@@ -705,6 +705,73 @@ mod tests {
         assert_eq!(returned_schemas(&result)[0]["name"], "weather");
         assert_eq!(seen.lock().unwrap().as_slice(), ["remote__calendar"]);
         assert_eq!(tool.deferred_prompt_section(), prompt);
+    }
+
+    async fn searched_names(stubs: Vec<DeferredMcpToolStub>, query: &str) -> Vec<String> {
+        let activated = Arc::new(Mutex::new(ActivatedToolSet::new()));
+        let tool = ToolSearchTool::new(make_deferred_set(stubs).await, activated);
+        let result = tool
+            .execute(serde_json::json!({ "query": query }))
+            .await
+            .unwrap();
+        returned_schemas(&result)
+            .iter()
+            .map(|schema| schema["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn keyword_search_ranks_by_the_words_that_matter() {
+        let stubs = vec![
+            make_stub(
+                "files__list",
+                "List the files in a directory for the given path.",
+            ),
+            make_stub("github__create_pull_request", "Open a pull request."),
+        ];
+        let query = "open a pull request for the changes in the branch";
+        let names = searched_names(stubs, query).await;
+        assert_eq!(names[0], "github__create_pull_request");
+    }
+
+    #[tokio::test]
+    async fn keyword_search_reads_input_parameters() {
+        let list = McpToolDef {
+            name: "list".to_string(),
+            description: Some("Returns issues.".to_string()),
+            input_schema: serde_json::json!({
+                "type": "object",
+                "properties": {"assignee": {"type": "string"}}
+            }),
+        };
+        let stubs = vec![
+            make_stub("tracker__delete", "Deletes issues."),
+            DeferredMcpToolStub::new("tracker__list".to_string(), list),
+        ];
+        let names = searched_names(stubs, "issues by assignee").await;
+        assert_eq!(names[0], "tracker__list");
+    }
+
+    #[tokio::test]
+    async fn keyword_search_finds_a_name_however_it_is_written() {
+        for query in [
+            "vault__getSecretValue",
+            "vault.getSecretValue",
+            "getSecretValue",
+            "get_secret_value",
+            "get secret value",
+        ] {
+            let stubs = vec![
+                make_stub("vault__getSecretList", "Lists what is stored."),
+                make_stub("vault__getSecretValue", "Reads what is stored."),
+            ];
+            let names = searched_names(stubs, query).await;
+            assert_eq!(
+                names.first().map(String::as_str),
+                Some("vault__getSecretValue"),
+                "{query}"
+            );
+        }
     }
 
     #[tokio::test]

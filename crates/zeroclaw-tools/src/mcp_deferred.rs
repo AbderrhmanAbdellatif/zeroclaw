@@ -36,6 +36,14 @@ impl DeferredMcpToolStub {
         }
     }
 
+    pub(crate) fn search_entry(&self) -> SearchEntry {
+        SearchEntry::new(
+            &self.prefixed_name,
+            &self.description,
+            &self.def.input_schema,
+        )
+    }
+
     /// Materialize this stub into a live [`McpToolWrapper`].
     ///
     /// `security` is the execution-scope [`SecurityPolicy`] snapshot (source of
@@ -130,32 +138,21 @@ impl DeferredMcpToolSet {
         self.stubs.iter().find(|s| s.prefixed_name == name)
     }
 
-    /// Keyword search — returns stubs whose name or description contains any
-    /// of the query terms (case-insensitive). Results are ranked by number of
-    /// matching terms (descending).
+    /// Keyword search over names, descriptions and input parameters, best
+    /// match first. An empty query returns the first stubs.
     pub fn search(&self, query: &str, max_results: usize) -> Vec<&DeferredMcpToolStub> {
-        let terms: Vec<String> = query
-            .split_whitespace()
-            .map(|t| t.to_ascii_lowercase())
-            .collect();
-        if terms.is_empty() {
+        if query.trim().is_empty() {
             return self.stubs.iter().take(max_results).collect();
         }
-
-        let mut scored: Vec<(&DeferredMcpToolStub, usize)> = self
+        let entries = self
             .stubs
             .iter()
-            .filter_map(|stub| {
-                let hits = deferred_search_score(&stub.prefixed_name, &stub.description, &terms);
-                if hits > 0 { Some((stub, hits)) } else { None }
-            })
+            .map(DeferredMcpToolStub::search_entry)
             .collect();
-
-        scored.sort_by_key(|entry| std::cmp::Reverse(entry.1));
-        scored
-            .into_iter()
+        ranked_names(entries, query)
+            .iter()
+            .filter_map(|name| self.get_by_name(name))
             .take(max_results)
-            .map(|(s, _)| s)
             .collect()
     }
 
@@ -176,13 +173,93 @@ impl DeferredMcpToolSet {
     }
 }
 
-/// Shared keyword ranking for MCP stubs and built-in schema metadata.
-pub(crate) fn deferred_search_score(name: &str, description: &str, terms: &[String]) -> usize {
-    let haystack = format!("{name} {description}").to_ascii_lowercase();
-    terms
-        .iter()
-        .filter(|term| haystack.contains(term.as_str()))
-        .count()
+/// A deferred tool as keyword search sees it.
+pub(crate) struct SearchEntry {
+    name: String,
+    words: Vec<String>,
+}
+
+impl SearchEntry {
+    pub(crate) fn new(name: &str, description: &str, parameters: &serde_json::Value) -> Self {
+        // A word of the name counts twice.
+        let mut words = [search_words(name), search_words(name)].concat();
+        words.extend(search_words(description));
+        parameter_words(parameters, &mut words, 0);
+        Self {
+            name: name.to_string(),
+            words,
+        }
+    }
+}
+
+/// Lowercase words without a plural "s". Names are split at marks and humps, as
+/// in `createIssue`.
+fn search_words(text: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(text.len());
+    let mut after_small = false;
+    for c in text.chars() {
+        if c.is_uppercase() && after_small {
+            spaced.push(' ');
+        }
+        spaced.extend(c.to_lowercase());
+        after_small = c.is_lowercase() || c.is_numeric();
+    }
+    spaced
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(|word| match word.strip_suffix('s') {
+            Some(stem) if stem.len() > 2 => stem.to_string(),
+            _ => word.to_string(),
+        })
+        .collect()
+}
+
+fn parameter_words(schema: &serde_json::Value, words: &mut Vec<String>, depth: usize) {
+    const MAX_DEPTH: usize = 8;
+    if depth > MAX_DEPTH {
+        return;
+    }
+    if let Some(properties) = schema.get("properties").and_then(|p| p.as_object()) {
+        for (name, property) in properties {
+            words.extend(search_words(name));
+            if let Some(text) = property.get("description").and_then(|d| d.as_str()) {
+                words.extend(search_words(text));
+            }
+            parameter_words(property, words, depth + 1);
+        }
+    }
+    if let Some(items) = schema.get("items") {
+        parameter_words(items, words, depth + 1);
+    }
+}
+
+/// Ranks deferred tools for a keyword query with BM25: a word that few tools
+/// have counts for more than a common one. Ties are ordered by name.
+pub(crate) fn ranked_names(entries: Vec<SearchEntry>, query: &str) -> Vec<String> {
+    const SATURATION: f32 = 1.2;
+    const LENGTH_EFFECT: f32 = 0.75;
+    let tools = entries.len() as f32;
+    let average = entries.iter().map(|e| e.words.len()).sum::<usize>() as f32 / tools.max(1.0);
+    let mut terms = search_words(query);
+    terms.sort_unstable();
+    terms.dedup();
+
+    let mut scored: Vec<(f32, SearchEntry)> = entries.into_iter().map(|e| (0.0, e)).collect();
+    for term in &terms {
+        let counts: Vec<f32> = scored
+            .iter()
+            .map(|(_, entry)| entry.words.iter().filter(|word| *word == term).count() as f32)
+            .collect();
+        let matching = counts.iter().filter(|count| **count > 0.0).count() as f32;
+        let rarity = (1.0 + (tools - matching + 0.5) / (matching + 0.5)).ln();
+        for ((score, entry), count) in scored.iter_mut().zip(counts) {
+            let length = 1.0 - LENGTH_EFFECT + LENGTH_EFFECT * entry.words.len() as f32 / average;
+            *score += rarity * count * (SATURATION + 1.0) / (count + SATURATION * length);
+        }
+    }
+    scored.retain(|(score, _)| *score > 0.0);
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    scored.into_iter().map(|(_, entry)| entry.name).collect()
 }
 
 // ── ActivatedToolSet ─────────────────────────────────────────────────────
